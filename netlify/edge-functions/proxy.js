@@ -1,0 +1,115 @@
+/**
+ * AnimeHub 视频代理 —— Netlify Edge Functions 版（Deno 运行时）
+ *
+ * 设计目标：最大程度缓解"大陆→GitHub"链路的间歇拥塞。
+ *
+ * 三层防护：
+ *   1. 首字节超时 —— 6s 内拿不到响应头判为拥塞，立刻重试
+ *   2. 失败重试 —— 主上游超时后换长超时再试一次（拥塞多持续几秒就过）
+ *   3. 完整 200 响应走 CDN 缓存 —— 整片下载第二次起不回源
+ *
+ * 注意：206 分段响应绝不进 CDN 缓存（不同 Range 会错位）。
+ */
+const OWNER = "yetanshixin";
+const REPO = "animation";
+const GH_BASE = `https://github.com/${OWNER}/${REPO}/releases/download`;
+
+const MIME = {
+  mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm",
+  mkv: "video/x-matroska", mov: "video/quicktime",
+};
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+  "Access-Control-Allow-Headers": "Range, If-Range",
+  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, X-Upstream",
+};
+
+/** 带 abort 的 fetch，只等响应头（不读 body） */
+async function fetchHead(target, method, headers, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(target, { method, headers, redirect: "follow", signal: ctrl.signal });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 顺序重试：首跳短超时快速判定拥塞，失败后长超时再试一次 */
+async function fetchWithRetry(target, method, headers) {
+  let r = await fetchHead(target, method, headers, 6000);
+  if (r && r.status < 500 && r.status !== 429) return r;
+  r = await fetchHead(target, method, headers, 25000);
+  return r && r.status < 500 ? r : null;
+}
+
+export default async (request) => {
+  try {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+
+    const url = new URL(request.url);
+    const parts = url.pathname.replace(/^\/+/, "").split("/").filter(Boolean);
+
+    // 根路径 / 健康检查 / 心跳端点
+    if (parts.length === 0 || parts[0] === "__ping") {
+      return new Response("AnimeHub Netlify proxy OK " + new Date().toISOString(), {
+        status: 200,
+        headers: { ...CORS, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+    if (parts.length < 2) return new Response("Bad path", { status: 400, headers: CORS });
+
+    const tag = parts[0];
+    const file = parts.slice(1).join("/");
+    if (!/^[\w.-]+$/.test(tag) || !/^[\w.-]+$/.test(file)) {
+      return new Response("Bad chars", { status: 400, headers: CORS });
+    }
+
+    const path = `${tag}/${file}`;
+    const target = `${GH_BASE}/${path}`;
+
+    const fwd = {};
+    const rng = request.headers.get("Range");
+    if (rng) fwd["Range"] = rng;
+    const ifr = request.headers.get("If-Range");
+    if (ifr) fwd["If-Range"] = ifr;
+
+    const method = request.method === "HEAD" ? "HEAD" : "GET";
+    const up = await fetchWithRetry(target, method, fwd);
+
+    if (!up) return new Response("Upstream timeout", { status: 504, headers: CORS });
+    if (up.status >= 500) return new Response("Upstream " + up.status, { status: 502, headers: CORS });
+    if (up.status >= 400) {
+      return new Response("Upstream " + up.status, { status: up.status, headers: CORS });
+    }
+
+    const ext = (file.split(".").pop() || "").toLowerCase();
+    const out = {
+      ...CORS,
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      "Accept-Ranges": "bytes",
+    };
+
+    // 缓存策略：只有完整 200（无 Range）才允许 CDN 缓存；206 必须 no-store
+    if (up.status === 200 && !rng) {
+      out["Cache-Control"] = "public, max-age=86400";
+      out["Netlify-CDN-Cache-Control"] =
+        "public, max-age=86400, stale-while-revalidate=604800, durable";
+    } else {
+      out["Cache-Control"] = "no-store";
+    }
+
+    const cl = up.headers.get("content-length"); if (cl) out["Content-Length"] = cl;
+    const cr = up.headers.get("content-range"); if (cr) out["Content-Range"] = cr;
+    const et = up.headers.get("etag"); if (et) out["ETag"] = et;
+
+    // 流式透传，不把整片读进内存
+    return new Response(up.body, { status: up.status, headers: out });
+  } catch (e) {
+    return new Response("Proxy error: " + e.message, { status: 500, headers: CORS });
+  }
+};
